@@ -1,0 +1,170 @@
+name: heron
+
+# Configuration lives in environment variables only. The values below are for
+# local use; in production they come from the task definition / secrets store.
+x-backend-env: &backend-env
+  NODE_ENV: production
+  LOG_LEVEL: info
+  DATABASE_HOST: mysql
+  DATABASE_PORT: "3306"
+  DATABASE_USER: heron
+  DATABASE_PASSWORD: heron
+  DATABASE_NAME: heron
+  REDIS_URL: redis://redis:6379/0
+  S3_BUCKET: heron-contracts
+  S3_REGION: us-east-1
+  S3_ENDPOINT: http://s3:8333
+  S3_FORCE_PATH_STYLE: "true"
+  AWS_ACCESS_KEY_ID: heron
+  AWS_SECRET_ACCESS_KEY: heron-s3-secret
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  MAIL_FROM: "Heron Contracts <no-reply@heron.local>"
+  APP_URL: http://localhost:8080
+  # Demo key only. Generate your own with: openssl rand -base64 32
+  FIELD_ENCRYPTION_KEY: "q1QHk2pYkG3bS0p6m2n9E1kQvH9b8m3a4XfQyJ2w7uM="
+  API_RATE_LIMIT_PER_MINUTE: "120"
+  # Lets testers point webhooks at local/private addresses. Off in production.
+  WEBHOOK_ALLOW_PRIVATE_TARGETS: "true"
+  DAILY_CHECK_CRON: "5 * * * *"
+
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  image: heron-backend:local
+  environment: *backend-env
+  restart: unless-stopped
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: heron-root
+      MYSQL_DATABASE: heron
+      MYSQL_USER: heron
+      MYSQL_PASSWORD: heron
+    command: ["--innodb-buffer-pool-size=512M", "--max-connections=300"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/01-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uheron -pheron --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # S3-compatible object storage. (MinIO's images were withdrawn from public
+  # registries in 2025, so this uses SeaweedFS; the app only speaks the S3 API
+  # through the AWS SDK, so on AWS it talks to real S3 unchanged.)
+  s3:
+    image: chrislusf/seaweedfs:3.85
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-master.volumeSizeLimitMB=1024", "-volume.max=50"]
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/ || exit 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "8025:8025" # web UI for caught emails
+    restart: unless-stopped
+
+  # One-shot: waits for MySQL and object storage, applies migrations, creates the bucket.
+  setup:
+    <<: *backend
+    command: ["node", "dist/cli.js", "setup"]
+    restart: "no"
+    depends_on:
+      mysql: { condition: service_healthy }
+      s3: { condition: service_started }
+
+  api1:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      INSTANCE_ID: api1
+    depends_on: &api-deps
+      setup: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      mailpit: { condition: service_started }
+    healthcheck: &api-health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+      start_period: 5s
+
+  api2:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      INSTANCE_ID: api2
+    depends_on: *api-deps
+    healthcheck: *api-health
+
+  worker:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
+    environment:
+      <<: *backend-env
+      INSTANCE_ID: worker
+    depends_on: *api-deps
+
+  # Entry point: nginx serves the React app and load-balances the two APIs.
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: heron-web:local
+    ports:
+      - "8080:80"
+    depends_on:
+      api1: { condition: service_healthy }
+      api2: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Operational commands: docker compose run --rm cli <command>
+  cli:
+    <<: *backend
+    entrypoint: ["node", "dist/cli.js"]
+    command: ["help"]
+    restart: "no"
+    profiles: ["tools"]
+    depends_on: *api-deps
+
+  # Test suite: docker compose run --rm tests
+  tests:
+    <<: *backend
+    command: ["npx", "vitest", "run"]
+    restart: "no"
+    profiles: ["tools"]
+    environment:
+      <<: *backend-env
+      DATABASE_NAME: heron_test
+      REDIS_URL: redis://redis:6379/1
+      LOG_LEVEL: warn
+    depends_on: *api-deps
+
+volumes:
+  mysql-data:
+  redis-data:
+  s3-data:
